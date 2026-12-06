@@ -87,6 +87,34 @@ then the whole install is one command:
 sh install.sh
 ```
 
+**Updating to a new version** — your parameters are not in the binaries: they
+live in `~/.codemaster/config.toml` and in the database storage, which the
+port keys (`cm-surrealdb-<port>`), so an indexed database survives an update
+untouched and the same install command is the update:
+
+```bash
+sh install.sh --keep-config        # release binaries only; config reused as-is
+sh install.sh                      # with CM_MERGE_TEMPLATE=1 the new build
+                                   # appends only the keys it adds, the rest
+                                   # of the file is preserved
+sh install.sh --from-source        # build the current checkout (run in it)
+```
+
+`--keep-config` touches nothing outside the binaries and fails loudly when
+`cm doctor` does not confirm the existing configuration; it never falls back
+to guessing coordinates. The installer replaces a daemon that still runs the
+previous build (`cm daemon start --restart-on-skew`); the restart waits for
+the old process to release its home before the new one starts, and every
+start is idempotent — a repeated `cm daemon start` after an interrupted run
+is a complete, not a reset. Refresh the skills into
+the agent directories after an update, then verify:
+
+```bash
+cm skill install --agent opencode --scope global   # or your agent/scope
+cm --version    # the new version, +g<commit> for a source build
+cm doctor       # configuration, database, daemon, binaries
+```
+
 Defaults match `docker-compose.yml` in this repository: image
 `surrealdb/surrealdb:v4.0.0`, loopback port `8001`,
 namespace `codemaster`. Non-default credentials are appended as a `[storage]`
@@ -135,7 +163,7 @@ by asking the agent to list its `codemaster_` tools. Configuration reloads
 without a restart. The adapter resolves the project from its working directory,
 so `cwd` decides which repository a question is about.
 
-The MCP surface is tiered (`[mcp] tools`, beads T337): by default a session
+The MCP surface is tiered (`[mcp] tools`): by default a session
 sees the eight core tools (`investigate`, `search_code`, `get_symbol`,
 `graph_query`, `get_context`, `map`, `project_overview`, `get_index_status`)
 — the rest are real tools of the build, unlisted to keep the per-turn schema
@@ -181,8 +209,8 @@ guessed port. `install.sh` writes the section for you; a scripted run passes
 
 ## Agent skills
 
-CodeMaster ships portable skills (`cm-explore`, `cm-impact`, `cm-debug`,
-`cm-quality`, `cm-refactor`, `beads`) in the open
+CodeMaster ships portable skills (`cm-explore`, `cm-impact`, `cm-architecture`,
+`cm-debug`, `cm-quality`, `cm-refactor`, `cm-review`, `cm-scip`, `beads`) in the open
 [Agent Skills](https://agentskills.io) format. They arrive as a release asset
 and are staged in `$CODEMASTER_HOME/skills/` (default `~/.codemaster/skills/`).
 Installing them into an agent is an explicit, separate action:
@@ -199,8 +227,8 @@ One consented step further: `cm init --integration opencode --yes` performs
 the same pieces the separate commands own — skills, the policy block, the
 project MCP registration (`codemode: false`, strict-JSON merge) — records each
 in `.codemaster/integration.lock.json`, previews with `--dry-run`, and is
-reversible with `cm init --integration-remove`. Registration targets
-(beads T342): `opencode`, `claude`, `cursor` (`.cursor/mcp.json`),
+reversible with `cm init --integration-remove`. Registration targets:
+`opencode`, `claude`, `cursor` (`.cursor/mcp.json`),
 `gemini-cli` (`.gemini/settings.json`) and `deepseek-harness`, which appends
 one `insert` entry mounting `@deepseek-ai/dsh-mcp-client` to the machine
 patch layer `$DSH_HOME/cordis.patch.yml`; `codex` answers with advice — cm
@@ -214,7 +242,7 @@ still installs nothing, so CI behaviour is unchanged. If the agent ends up not
 seeing cm, `cm doctor --agent opencode` names what is proven, what is missing,
 and what cm cannot observe from here.
 
-The reminder plugin (beads T249, ADR-0040) nudges an agent back to cm after
+The reminder plugin (ADR-0040) nudges an agent back to cm after
 three consecutive grep/read/glob fallbacks — once per session, never blocking,
 and silent when no `codemaster_*` tools are visible to the model. To reproduce
 it in your own repository:
