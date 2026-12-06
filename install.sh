@@ -70,6 +70,11 @@ DB_IMAGE="${SURREALDB_IMAGE:-}"
 DB_USER="${SURREALDB_USER:-}"
 DB_PASS="${SURREALDB_PASSWORD:-}"
 DB_PORT="${SURREALDB_PORT:-}"
+# Memory reservation of the database container (beads T516). SurrealDB sizes its
+# caches from the memory it can see; with no limit it reads the HOST's total, and
+# on a machine that also pins a GPU model the kernel answers by swapping the
+# cache — which is how a routine index operation turns into an hour of disk I/O.
+DB_MEM="${SURREALDB_MEM_LIMIT:-8g}"
 # External instance (--db none): full connection coordinates, asked interactively.
 DB_ENDPOINT="${CM_STORAGE_ENDPOINT:-}"
 DB_MISSING_HINT=""
@@ -168,6 +173,11 @@ SurrealDB:
   --password PASS      SurrealDB password (env SURREALDB_PASSWORD; asked interactively,
                        empty answer = generated)
   --port PORT          SurrealDB loopback port (env SURREALDB_PORT; asked interactively).
+  --mem SIZE           memory limit of the database container, e.g. 4g or 512m
+                       (env SURREALDB_MEM_LIMIT; default 8g). The database sizes its
+                       caches from this number, so it is a reservation, not a guess.
+  --mem-unlimited      do not limit the database container's memory (not recommended:
+                       the caches then size themselves from the whole host)
                        The port keys the managed instance: container
                        cm-surrealdb-<port>, volume cm-surrealdb-<port>-data, so
                        several instances can coexist on one machine.
@@ -202,6 +212,8 @@ while [ $# -gt 0 ]; do
         --user) DB_USER=$2; shift 2 ;;
         --password) DB_PASS=$2; DB_PASS_SET=1; shift 2 ;;
         --port) DB_PORT=$2; shift 2 ;;
+        --mem) DB_MEM=$2; shift 2 ;;
+        --mem-unlimited) DB_MEM=""; shift 2 ;;
         --endpoint) DB_ENDPOINT=$2; shift 2 ;;
         --namespace) DB_NAMESPACE=$2; shift 2 ;;
         --database) DB_DATABASE=$2; shift 2 ;;
@@ -234,6 +246,17 @@ if [ "$FROM_SOURCE" = 1 ]; then ASSET_NEEDED=0; fi
 case "$DB" in
     ""|auto|compose|docker|podman|none) ;;
     *) die "invalid --db: $DB (use auto|compose|docker|podman|none)" ;;
+esac
+
+# The memory limit reaches both `docker compose` (mem_limit) and `docker run`
+# (--memory), which parse sizes like 8g / 512m / 2048000. A typo here is not a
+# cosmetic failure: compose accepts the string and docker rejects the unit, so
+# the two branches would silently disagree about how much the database may hold.
+case "$DB_MEM" in
+    "") ;;
+    *[!0-9kmgtKMGT]*) die "invalid --mem: $DB_MEM (use e.g. 4g, 512m, or --mem-unlimited)" ;;
+    [0-9]*) ;;
+    *) die "invalid --mem: $DB_MEM must start with a number, e.g. 8g" ;;
 esac
 
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -937,6 +960,18 @@ start_surreal() {
     conflicting=$(other_container_on_port)
     [ -z "$conflicting" ] || die "container '$conflicting' already publishes 127.0.0.1:$DB_PORT; stop it ($RUNNER rm -f $conflicting) or pick another port"
 
+    # One decision, two transports (beads T516): compose reads mem_limit, run
+    # reads --memory. An empty $DB_MEM means the operator asked for no limit, and
+    # then the cache sizes itself from the host — said out loud, never silently.
+    if [ -z "$DB_MEM" ]; then
+        MEM_LINE=""
+        MEM_FLAG=""
+        log "the database container is started WITHOUT a memory limit; SurrealDB will size its caches from the host's RAM"
+    else
+        MEM_LINE="    mem_limit: \${SURREALDB_MEM_LIMIT:-$DB_MEM}"
+        MEM_FLAG="--memory=$DB_MEM"
+    fi
+
     if "$RUNNER" ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER"; then
         log "container $CONTAINER already running; leaving it untouched"
         verify_storage
@@ -956,6 +991,7 @@ services:
     volumes:
       - surrealdb-data:/data
     restart: unless-stopped
+$MEM_LINE
     healthcheck:
       test: ["CMD", "/surreal", "is-ready", "--endpoint", "ws://localhost:8000"]
       interval: 5s
@@ -976,10 +1012,12 @@ EOF
             "$RUNNER" start "$CONTAINER" >/dev/null
         else
             log "starting $CONTAINER via $RUNNER"
+            # shellcheck disable=SC2086 # $MEM_FLAG is one option or empty, never a glob
             "$RUNNER" run -d --name "$CONTAINER" \
                 -p "127.0.0.1:$DB_PORT:8000" \
                 -v "$VOL:/data" \
                 --restart unless-stopped \
+                $MEM_FLAG \
                 "$DB_IMAGE" \
                 start --user "$DB_USER" --pass "$DB_PASS" --bind 0.0.0.0:8000 surrealkv:/data/db >/dev/null
         fi
