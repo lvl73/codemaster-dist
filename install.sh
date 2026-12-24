@@ -4,7 +4,7 @@
 # Detects the OS, CPU and C library of this machine, downloads the matching
 # release binaries (cm, cm-mcp, cm-daemon) plus the agent skills, checks that
 # the downloaded build actually runs here, installs them into a directory on
-# PATH and optionally starts the local SurrealDB service through Docker,
+# PATH and optionally starts the local PostgreSQL service through Docker,
 # Podman or docker compose. No root is needed: the default prefix is a
 # writable directory already on PATH (~/.local/bin).
 #
@@ -64,31 +64,39 @@ ASSET_NEEDED=1
 ALLOW_UNSUPPORTED=0                              # downgrade platform checks to warnings
 UNVERIFIED_ASSETS=0                              # tolerate a missing .sha256 asset
 PATH_MODE=""                                     # "" = ask/print | yes = edit rc | no = never
-# SurrealDB parameters: intentionally without hardcoded defaults. Flags and
+# PostgreSQL parameters: intentionally without hardcoded defaults. Flags and
 # env vars win; in an interactive run the installer asks for whatever is unset.
-DB_IMAGE="${SURREALDB_IMAGE:-}"
-DB_USER="${SURREALDB_USER:-}"
-DB_PASS="${SURREALDB_PASSWORD:-}"
-DB_PORT="${SURREALDB_PORT:-}"
-# Memory reservation of the database container (beads T516). SurrealDB sizes its
-# caches from the memory it can see; with no limit it reads the HOST's total, and
-# on a machine that also pins a GPU model the kernel answers by swapping the
-# cache — which is how a routine index operation turns into an hour of disk I/O.
-DB_MEM="${SURREALDB_MEM_LIMIT:-8g}"
+DB_IMAGE="${PG_IMAGE:-}"
+DB_USER="${PG_USER:-}"
+DB_PASS="${PG_PASSWORD:-}"
+DB_PORT="${PG_PORT:-}"
+# Memory reservation of the database container (beads T516). PostgreSQL sizes
+# shared_buffers from the memory it can see; with no limit it reads the HOST's
+# total, and on a machine that also pins a GPU model the kernel answers by
+# swapping — which is how a routine index operation turns into an hour of
+# disk I/O.
+DB_MEM="${PG_MEM_LIMIT:-8g}"
 # External instance (--db none): full connection coordinates, asked interactively.
 DB_ENDPOINT="${CM_STORAGE_ENDPOINT:-}"
 DB_MISSING_HINT=""
-DB_NAMESPACE="${SURREALDB_NAMESPACE:-}"
-DB_DATABASE="${SURREALDB_DATABASE:-}"
-# Per-instance identity of the managed SurrealDB: the loopback port is the
+DB_DATABASE="${PG_DATABASE:-}"
+# storage.namespace is one of the five coordinate keys the daemon requires to
+# be non-empty (StorageConfig::REQUIRED_KEYS), but PostgreSQL does not use it
+# (PgConfig has no namespace — it is a SurrealDB concept). write_storage_config
+# still has to emit it or `cm config init --from-environment` fills the key with
+# the empty template default and the daemon refuses to start ("storage.namespace
+# are missing"). Default to the product name; overridable, never asked (it
+# carries no meaning for the postgres engine).
+DB_NAMESPACE="${CODEMASTER_STORAGE_NAMESPACE:-codemaster}"
+# Per-instance identity of the managed PostgreSQL: the loopback port is the
 # instance key. A second instance on another port never shares a volume, a
 # container name or a compose project with the first one, and neither collides
 # with a project-local dev docker-compose (same-name collision destroyed a
 # developer's stack and made verify_storage reject the "new" password, because
-# SurrealDB bootstraps the root user only once, at empty-storage init).
-PROJECT=""        # cm-surrealdb-<port>, set once the port is resolved
-CONTAINER=""      # cm-surrealdb-<port>
-VOL=""            # cm-surrealdb-<port>-data
+# PostgreSQL bootstraps the superuser password only once, at empty-storage init).
+PROJECT=""        # cm-postgres-<port>, set once the port is resolved
+CONTAINER=""      # cm-postgres-<port>
+VOL=""            # cm-postgres-<port>-data
 DB_EXPLICIT=0
 DOCKER_OK=0
 PODMAN_OK=0
@@ -100,6 +108,7 @@ NO_SKILLS=0
 NO_USAGE=0
 MERGE_TEMPLATE="${CM_MERGE_TEMPLATE:-0}"
 KEEP_CONFIG=0
+WITH_COMMUNITIES=0
 STORAGE_REUSED=0
 LOCAL_SKILLS=""
 SKILLS_SRC=""
@@ -158,32 +167,34 @@ Install:
                        keys it lacks (cm-config owns the merge; comments,
                        order, unknown keys and [storage] stay untouched;
                        second run = 0 changes) (env CM_MERGE_TEMPLATE=1)
+  --with-communities   enable seeded Leiden community detection ([communities]
+                       in config.toml; seed 17, algorithm leiden-rbconfig-1)
   --keep-config        never touch the configuration: reuse a working
                        config.toml as it is (fails if doctor does not confirm
                        it). A repeat run on a live install needs no answers
-  --no-run             do not start SurrealDB or the daemon
+  --no-run             do not start PostgreSQL or the daemon
   -y, --yes            non-interactive: accept defaults (env CM_ASSUME_YES=1)
   -h, --help           show this help
 
-SurrealDB:
+PostgreSQL:
   --db MODE            auto|compose|docker|podman|none (default: prompt or auto)
-  --image REF          SurrealDB image (env SURREALDB_IMAGE; interactive prompt
-                       defaults to surrealdb/surrealdb:v4.0.0)
-  --user NAME          SurrealDB username (env SURREALDB_USER; asked interactively)
-  --password PASS      SurrealDB password (env SURREALDB_PASSWORD; asked interactively,
+  --image REF          PostgreSQL image (env PG_IMAGE; interactive prompt
+                       defaults to pgvector/pgvector:pg17)
+  --user NAME          PostgreSQL superuser (env PG_USER; asked interactively)
+  --password PASS      PostgreSQL password (env PG_PASSWORD; asked interactively,
                        empty answer = generated)
-  --port PORT          SurrealDB loopback port (env SURREALDB_PORT; asked interactively).
+  --port PORT          PostgreSQL loopback port (env PG_PORT; asked interactively).
   --mem SIZE           memory limit of the database container, e.g. 4g or 512m
-                       (env SURREALDB_MEM_LIMIT; default 8g). The database sizes its
-                       caches from this number, so it is a reservation, not a guess.
+                       (env PG_MEM_LIMIT; default 8g). PostgreSQL sizes
+                       shared_buffers from this number, so it is a reservation,
+                       not a guess.
   --mem-unlimited      do not limit the database container's memory (not recommended:
-                       the caches then size themselves from the whole host)
+                       shared_buffers then sizes itself from the whole host)
                        The port keys the managed instance: container
-                       cm-surrealdb-<port>, volume cm-surrealdb-<port>-data, so
+                       cm-postgres-<port>, volume cm-postgres-<port>-data, so
                        several instances can coexist on one machine.
-  --endpoint HOST:PORT your own SurrealDB for --db none (env CM_STORAGE_ENDPOINT)
-  --namespace NAME     storage namespace (env SURREALDB_NAMESPACE, prompt default: codemaster)
-  --database NAME      storage database (env SURREALDB_DATABASE, prompt default: local)
+  --endpoint HOST:PORT your own PostgreSQL for --db none (env CM_STORAGE_ENDPOINT)
+  --database NAME      storage database (env PG_DATABASE, prompt default: codemaster)
 
 Repeat installs without retyping flags — put the stable choices in a file:
   ~/.codemaster/install.env      (or point CM_INSTALL_ENV elsewhere)
@@ -191,7 +202,7 @@ Repeat installs without retyping flags — put the stable choices in a file:
     CM_FROM_SOURCE=1
     CM_MERGE_TEMPLATE=1
     CM_ASSUME_YES=1
-    SURREALDB_PORT=8001
+    PG_PORT=5432
   sh install.sh            # then this single command is the whole install
 Flags override the file; the file never overrides a flag given on the line.
 
@@ -215,7 +226,6 @@ while [ $# -gt 0 ]; do
         --mem) DB_MEM=$2; shift 2 ;;
         --mem-unlimited) DB_MEM=""; shift 2 ;;
         --endpoint) DB_ENDPOINT=$2; shift 2 ;;
-        --namespace) DB_NAMESPACE=$2; shift 2 ;;
         --database) DB_DATABASE=$2; shift 2 ;;
         --home) HOME_DIR=$2; shift 2 ;;
         --triple) TRIPLE=$2; TRIPLE_EXPLICIT=1; shift 2 ;;
@@ -232,6 +242,7 @@ while [ $# -gt 0 ]; do
         --no-usage) NO_USAGE=1; shift ;;
         --merge-template) MERGE_TEMPLATE=1; shift ;;
         --keep-config) KEEP_CONFIG=1; shift ;;
+        --with-communities) WITH_COMMUNITIES=1; shift ;;
         --no-run) SKIP_RUN=1; shift ;;
         -y|--yes) ASSUME_YES=1; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -633,7 +644,7 @@ install_binaries() {
         || die "the installed binary does not run: $PREFIX/cm --version failed"
 }
 
-# ---------------------------------------------------------------- surrealdb
+# ---------------------------------------------------------------- postgres
 install_skills() {
     # Скилы — данные, а не код: они кладутся в домашний каталог CodeMaster и уже
     # оттуда раскладываются по агентам командой `cm skill install` (T153, T154).
@@ -720,7 +731,7 @@ preflight_runtimes() {
     if have podman && podman info >/dev/null 2>&1; then PODMAN_OK=1; fi
     if [ "$DOCKER_OK" = 0 ] && [ "$PODMAN_OK" = 0 ]; then
         # shellcheck disable=SC2016  # $HOME в цитируемом совете не раскрывается намеренно
-        die "no usable container runtime: $(have docker && printf 'the docker CLI is installed but no daemon is reachable through it.\n  Docker Desktop: start it, or enable Settings -> Advanced ->\n  \"Allow the default Docker socket to be used\", or re-run as your desktop\n  user (not sudo) / export DOCKER_HOST=unix://\$HOME/.docker/run/docker.sock.\n  ' || printf 'docker is not installed.\n')$(have podman || printf 'podman is not installed.\n')Start SurrealDB yourself and re-run with --db none, or fix the runtime above."
+        die "no usable container runtime: $(have docker && printf 'the docker CLI is installed but no daemon is reachable through it.\n  Docker Desktop: start it, or enable Settings -> Advanced ->\n  \"Allow the default Docker socket to be used\", or re-run as your desktop\n  user (not sudo) / export DOCKER_HOST=unix://\$HOME/.docker/run/docker.sock.\n  ' || printf 'docker is not installed.\n')$(have podman || printf 'podman is not installed.\n')Start PostgreSQL yourself and re-run with --db none, or fix the runtime above."
     fi
 }
 
@@ -738,19 +749,19 @@ pick_db_mode() {
 # installs the same (project, service) identity, and the second `up -d` would
 # recreate the first instance's container.
 instance_names() {
-    PROJECT=cm-surrealdb-$DB_PORT
-    CONTAINER=cm-surrealdb-$DB_PORT
-    VOL=cm-surrealdb-$DB_PORT-data
+    PROJECT=cm-postgres-$DB_PORT
+    CONTAINER=cm-postgres-$DB_PORT
+    VOL=cm-postgres-$DB_PORT-data
 }
 
-# SurrealDB sets the root password only when the storage directory is empty;
+# PostgreSQL sets the superuser password only when the data directory is empty;
 # restarting with another --pass silently keeps the original one. When the
 # instance already exists, ask for the password that actually works instead of
 # collecting one that cannot (and offer an explicit, confirmed reset).
 reuse_existing_storage() {
     "$RUNNER" volume inspect "$VOL" >/dev/null 2>&1 || return 0
     log "existing storage found: volume $VOL (container $CONTAINER)"
-    log "its root password was set at the first init; restarting with a different password does not change it"
+    log "its superuser password was set at the first init; restarting with a different password does not change it"
     interactive || return 0
     printf 'reuse this storage? [Y/n] '
     read -r ans
@@ -765,7 +776,7 @@ reuse_existing_storage() {
             log "note: a reset volume needs the new credentials in $HOME_DIR/config.toml; this run rewrites [storage] when it finishes"
             ;;
         *)
-            [ -n "$DB_USER" ] || { printf 'SurrealDB username of the existing storage (no default): '
+            [ -n "$DB_USER" ] || { printf 'PostgreSQL superuser of the existing storage (no default): '
                 read -r DB_USER; }
             if [ -z "$DB_PASS" ]; then
                 printf 'password of the existing storage (the one set at its first init): '
@@ -790,11 +801,11 @@ ask_db_mode() {
     [ -n "${CM_DB:-}" ] && return
     [ "$DB_EXPLICIT" = 1 ] && return
     cat <<EOF
-How should the local SurrealDB service be started?
+How should the local PostgreSQL service be started?
   1) compose  - write $HOME_DIR/docker-compose.yml and docker compose up -d (recommended)
   2) docker   - plain docker run
   3) podman   - plain podman run
-  4) none     - I run SurrealDB myself (or already do)
+  4) none     - I run PostgreSQL myself (or already do)
 EOF
     printf 'choice [1]: '
     read -r ans
@@ -807,16 +818,16 @@ EOF
 wait_ready() {
     i=0
     while [ $i -lt 60 ]; do
-        if "$RUNNER" exec "$CONTAINER" /surreal is-ready --endpoint "ws://localhost:8000" >/dev/null 2>&1; then
-            log "SurrealDB is ready on 127.0.0.1:$DB_PORT"
+        if "$RUNNER" exec "$CONTAINER" pg_isready -h localhost -U "$DB_USER" -d "$DB_DATABASE" >/dev/null 2>&1; then
+            log "PostgreSQL is ready on 127.0.0.1:$DB_PORT"
             return 0
         fi
         i=$((i + 1)); sleep 1
     done
-    die "SurrealDB did not become ready in 60s; check: $RUNNER logs $CONTAINER"
+    die "PostgreSQL did not become ready in 60s; check: $RUNNER logs $CONTAINER"
 }
 
-# Resolves the SurrealDB parameters. Port, namespace and database are
+# Resolves the PostgreSQL parameters. Port and database are
 # *proposals* the installer records into config.toml; the username and the
 # password are never invented: CodeMaster has no built-in credentials
 # (ADR-0027), so a scripted run has to say them (--password "" generates one)
@@ -827,31 +838,27 @@ ask_db_params() {
     else
         DB_MISSING_HINT=" (pass --user and --password, or --password \" \" to generate one)"
     fi
-    img_def=surrealdb/surrealdb:v4.0.0
-    ns_def=codemaster; db_def=local
+    img_def=pgvector/pgvector:pg17
+    db_def=codemaster
     # An existing configuration is the default for an empty answer (T204):
     # re-running the installer on a live machine must be Enter-Enter-Enter,
     # not a re-interrogation. Values are read, never rewritten here — the
     # writing stays in write_storage_config/cm-config (rule 3).
     cur_endpoint=$(stored_value endpoint)
     cur_user=$(stored_value username)
-    cur_namespace=$(stored_value namespace)
     cur_database=$(stored_value database)
     if [ "$DB" = none ]; then
         if interactive; then
-            [ -n "$DB_ENDPOINT" ] || { printf 'Your SurrealDB endpoint host:port%s: ' \
+            [ -n "$DB_ENDPOINT" ] || { printf 'Your PostgreSQL endpoint host:port%s: ' \
                     "${cur_endpoint:+ [$cur_endpoint]}"
                 read -r DB_ENDPOINT; DB_ENDPOINT=${DB_ENDPOINT:-$cur_endpoint}; }
-            [ -n "$DB_USER" ] || { printf 'SurrealDB username%s: ' "${cur_user:+ [$cur_user]}"
+            [ -n "$DB_USER" ] || { printf 'PostgreSQL superuser%s: ' "${cur_user:+ [$cur_user]}"
                 read -r DB_USER; DB_USER=${DB_USER:-$cur_user}; }
-            [ -n "$DB_PASS" ] || { printf 'SurrealDB password for %s (no default): ' "${DB_USER:-?}"
+            [ -n "$DB_PASS" ] || { printf 'PostgreSQL password for %s (no default): ' "${DB_USER:-?}"
                 read_secret DB_PASS; }
-            [ -n "$DB_NAMESPACE" ] || { printf 'Namespace [%s]: ' "${cur_namespace:-$ns_def}"
-                read -r DB_NAMESPACE; DB_NAMESPACE=${DB_NAMESPACE:-${cur_namespace:-$ns_def}}; }
             [ -n "$DB_DATABASE" ] || { printf 'Database [%s]: ' "${cur_database:-$db_def}"
                 read -r DB_DATABASE; DB_DATABASE=${DB_DATABASE:-${cur_database:-$db_def}}; }
         fi
-        DB_NAMESPACE=${DB_NAMESPACE:-${cur_namespace:-$ns_def}}
         DB_DATABASE=${DB_DATABASE:-${cur_database:-$db_def}}
         require_credentials
         return 0
@@ -859,35 +866,34 @@ ask_db_params() {
 
     [ -n "$DB_IMAGE" ] || DB_IMAGE=$img_def
     if interactive; then
-        printf 'SurrealDB image [%s]: ' "$DB_IMAGE"; read -r ans
+        printf 'PostgreSQL image [%s]: ' "$DB_IMAGE"; read -r ans
         [ -n "$ans" ] && DB_IMAGE=$ans
         if [ -z "$DB_PORT" ]; then
             port_def=${cur_endpoint##*:}
-            case "$port_def" in ''|*[!0-9]*) port_def=8001 ;; esac
-            printf 'SurrealDB loopback port [%s]: ' "$port_def"; read -r DB_PORT
+            case "$port_def" in ''|*[!0-9]*) port_def=5432 ;; esac
+            printf 'PostgreSQL loopback port [%s]: ' "$port_def"; read -r DB_PORT
             DB_PORT=${DB_PORT:-$port_def}
         fi
     fi
-    DB_PORT=${DB_PORT:-8001}
-    DB_NAMESPACE=${DB_NAMESPACE:-$ns_def}
+    DB_PORT=${DB_PORT:-5432}
     DB_DATABASE=${DB_DATABASE:-$db_def}
     DB_ENDPOINT=127.0.0.1:$DB_PORT
-    # Port is known → the instance has a name; an existing storage changes what
+    # Port is known -> the instance has a name; an existing storage changes what
     # the credentials questions mean (reuse asks for the original password, and
     # its reset is confirmed by typing the volume name).
     instance_names
     reuse_existing_storage
     if interactive; then
-        [ -n "$DB_USER" ] || { printf 'SurrealDB root username (no default): '; read -r DB_USER; }
+        [ -n "$DB_USER" ] || { printf 'PostgreSQL superuser (no default): '; read -r DB_USER; }
         if [ -z "$DB_PASS" ]; then
-            printf 'SurrealDB root password [Enter = generate]: '; read -r DB_PASS
+            printf 'PostgreSQL superuser password [Enter = generate]: '; read -r DB_PASS
         fi
     fi
     # An explicit empty --password is the documented way to ask for a generated
     # secret in a scripted run; it is not the same as "not provided".
     if [ -z "$DB_PASS" ] && [ "$DB_PASS_SET" = 1 ]; then
         DB_PASS=$(gen_pass)
-        log "generated SurrealDB password: $DB_PASS"
+        log "generated PostgreSQL password: $DB_PASS"
     fi
     require_credentials
     return 0
@@ -905,43 +911,46 @@ require_credentials() {
 }
 
 
-# Checks that the daemon will actually be able to connect: SurrealDB REST
-# /status with basic auth. ATTEMPTS guards against a container that is ready
-# on the socket but still initializing credentials. A 401/403 means the
-# endpoint is alive and the credentials are wrong — retrying cannot help, and
-# the message says so instead of blaming "dead endpoint".
+# Checks that the daemon will actually be able to connect: psql SELECT 1
+# with the given credentials. A connection refusal means the endpoint is
+# dead; a password failure means the endpoint is alive but the credentials
+# are wrong -- retrying cannot help, and the message says so instead of
+# blaming "dead endpoint". For a managed container the check runs inside
+# it; for --db none it runs on the host (psql required, else warned).
 verify_storage() {
     attempts=${1:-3}
-    if ! have curl; then
-        log "warning: curl not found, cannot verify storage credentials before daemon start"
+    if [ "$DB" != none ]; then
+        i=0
+        while [ $i -lt "$attempts" ]; do
+            if "$RUNNER" exec -e PGPASSWORD="$DB_PASS" "$CONTAINER" \
+                 psql -h localhost -U "$DB_USER" -d "$DB_DATABASE" -tAc 'SELECT 1' >/dev/null 2>&1; then
+                log "storage verified: $DB_ENDPOINT accepts user '$DB_USER' (database '$DB_DATABASE')"
+                return 0
+            fi
+            i=$((i + 1)); sleep 2
+        done
+        if [ -n "$VOL" ]; then
+            die "PostgreSQL at $DB_ENDPOINT does not accept user '$DB_USER': an existing storage keeps the superuser password of its first initialization. Re-run install.sh and enter that password, or reset this instance (deletes every indexed project): $RUNNER rm -f $CONTAINER; $RUNNER volume rm $VOL"
+        fi
+        die "PostgreSQL at $DB_ENDPOINT does not accept user '$DB_USER': wrong credentials for your own instance; fix them and re-run install.sh"
+    fi
+    if ! have psql; then
+        log "warning: psql not found, cannot verify storage credentials before daemon start"
         return 0
     fi
-    i=0; code=000
+    host=${DB_ENDPOINT%:*}; port=${DB_ENDPOINT##*:}
+    i=0
     while [ $i -lt "$attempts" ]; do
-        code=$(curl -s -o /dev/null -m 5 -w '%{http_code}' -u "$DB_USER:$DB_PASS" "http://$DB_ENDPOINT/status" 2>/dev/null || true)
-        code=${code:-000}
-        case "$code" in 2*) log "storage verified: $DB_ENDPOINT accepts user '$DB_USER'"; return 0 ;; esac
-        case "$code" in 401|403) break ;; esac
+        if PGPASSWORD="$DB_PASS" psql -h "$host" -p "$port" -U "$DB_USER" -d "$DB_DATABASE" -tAc 'SELECT 1' >/dev/null 2>&1; then
+            log "storage verified: $DB_ENDPOINT accepts user '$DB_USER' (database '$DB_DATABASE')"
+            return 0
+        fi
         i=$((i + 1)); sleep 2
     done
-    case "$code" in
-        401|403)
-            if [ -n "$VOL" ]; then
-                die "SurrealDB at $DB_ENDPOINT is alive but rejects user '$DB_USER': an existing storage keeps the root password of its first initialization. Re-run install.sh and enter that password, or reset this instance (deletes every indexed project): $RUNNER rm -f $CONTAINER; $RUNNER volume rm $VOL"
-            else
-                die "SurrealDB at $DB_ENDPOINT is alive but rejects user '$DB_USER': wrong credentials for your own instance; fix them and re-run install.sh"
-            fi
-            ;;
-        000)
-            die "cannot reach SurrealDB at $DB_ENDPOINT: nothing is listening (wrong port or dead container); check: ${RUNNER:-docker} ps and ${RUNNER:-docker} logs ${CONTAINER:-<container>}"
-            ;;
-        *)
-            die "SurrealDB at $DB_ENDPOINT answered HTTP $code to /status for user '$DB_USER'"
-            ;;
-    esac
+    die "cannot reach PostgreSQL at $DB_ENDPOINT: nothing is listening or the credentials are wrong; check: psql -h $host -p $port -U $DB_USER -d $DB_DATABASE"
 }
 
-start_surreal() {
+start_postgres() {
     pick_db_mode
     ask_db_mode
     case "$DB" in
@@ -950,25 +959,20 @@ start_surreal() {
         podman)  have podman || die "podman not found"
                  [ "$PODMAN_OK" = 1 ] || die "podman is installed but its service is not reachable; start it or choose --db none" ;;
         none)    ask_db_params
-                 log "using your own SurrealDB at $DB_ENDPOINT"; verify_storage; return ;;
+                 log "using your own PostgreSQL at $DB_ENDPOINT"; verify_storage; return ;;
     esac
     case "$DB" in docker|compose) RUNNER=docker ;; podman) RUNNER=podman ;; esac
-    # ask_db_params needs $RUNNER: the instance is keyed by the port resolved
-    # there, and an existing storage must be detected before the password is asked.
     ask_db_params
 
     conflicting=$(other_container_on_port)
     [ -z "$conflicting" ] || die "container '$conflicting' already publishes 127.0.0.1:$DB_PORT; stop it ($RUNNER rm -f $conflicting) or pick another port"
 
-    # One decision, two transports (beads T516): compose reads mem_limit, run
-    # reads --memory. An empty $DB_MEM means the operator asked for no limit, and
-    # then the cache sizes itself from the host — said out loud, never silently.
     if [ -z "$DB_MEM" ]; then
         MEM_LINE=""
         MEM_FLAG=""
-        log "the database container is started WITHOUT a memory limit; SurrealDB will size its caches from the host's RAM"
+        log "the database container is started WITHOUT a memory limit; PostgreSQL will size shared_buffers from the host's RAM"
     else
-        MEM_LINE="    mem_limit: \${SURREALDB_MEM_LIMIT:-$DB_MEM}"
+        MEM_LINE="    mem_limit: \${PG_MEM_LIMIT:-$DB_MEM}"
         MEM_FLAG="--memory=$DB_MEM"
     fi
 
@@ -982,26 +986,27 @@ start_surreal() {
         mkdir -p "$HOME_DIR"
         cat > "$HOME_DIR/docker-compose.yml" <<EOF
 services:
-  surrealdb:
+  postgres:
     image: $DB_IMAGE
     container_name: $CONTAINER
-    command: start --user $DB_USER --pass $DB_PASS --bind 0.0.0.0:8000 surrealkv:/data/db
+    environment:
+      POSTGRES_USER: $DB_USER
+      POSTGRES_PASSWORD: $DB_PASS
+      POSTGRES_DB: $DB_DATABASE
     ports:
-      - "127.0.0.1:$DB_PORT:8000"
+      - "127.0.0.1:$DB_PORT:5432"
     volumes:
-      - surrealdb-data:/data
+      - postgres-data:/var/lib/postgresql/data
     restart: unless-stopped
 $MEM_LINE
     healthcheck:
-      test: ["CMD", "/surreal", "is-ready", "--endpoint", "ws://localhost:8000"]
+      test: ["CMD-SHELL", "pg_isready -U $DB_USER -d $DB_DATABASE"]
       interval: 5s
       timeout: 3s
       retries: 20
 
 volumes:
-  surrealdb-data:
-    # Explicit name: compose otherwise prefixes <project>_ and the installer
-    # would look for (and reuse) a volume that does not exist.
+  postgres-data:
     name: $VOL
 EOF
         log "wrote $HOME_DIR/docker-compose.yml"
@@ -1014,12 +1019,14 @@ EOF
             log "starting $CONTAINER via $RUNNER"
             # shellcheck disable=SC2086 # $MEM_FLAG is one option or empty, never a glob
             "$RUNNER" run -d --name "$CONTAINER" \
-                -p "127.0.0.1:$DB_PORT:8000" \
-                -v "$VOL:/data" \
+                -p "127.0.0.1:$DB_PORT:5432" \
+                -v "$VOL:/var/lib/postgresql/data" \
+                -e "POSTGRES_USER=$DB_USER" \
+                -e "POSTGRES_PASSWORD=$DB_PASS" \
+                -e "POSTGRES_DB=$DB_DATABASE" \
                 --restart unless-stopped \
                 $MEM_FLAG \
-                "$DB_IMAGE" \
-                start --user "$DB_USER" --pass "$DB_PASS" --bind 0.0.0.0:8000 surrealkv:/data/db >/dev/null
+                "$DB_IMAGE" >/dev/null
         fi
     fi
     wait_ready
@@ -1037,7 +1044,7 @@ write_storage_config() {
     cfg="$HOME_DIR/config.toml"
     block="[storage]
 mode = \"server\"
-engine = \"surreal_db\"
+engine = \"postgres\"
 endpoint = \"$(toml_escape "$DB_ENDPOINT")\"
 username = \"$(toml_escape "$DB_USER")\"
 password = \"$(toml_escape "$DB_PASS")\"
@@ -1079,7 +1086,7 @@ database = \"$(toml_escape "$DB_DATABASE")\"
     # shellcheck disable=SC2012
     mode=$(ls -l "$cfg" | awk '{print substr($1, length($1)-2)}')
     [ "$mode" = 600 ] || log "warning: $cfg has mode $mode, expected 600 (credentials inside)"
-    log "wrote $cfg (mode 600): endpoint $DB_ENDPOINT, user $DB_USER, namespace $DB_NAMESPACE, database $DB_DATABASE"
+    log "wrote $cfg (mode 600): endpoint $DB_ENDPOINT, user $DB_USER, database $DB_DATABASE"
 }
 
 # Drops the [storage] section from a TOML file: the section ends at the next
@@ -1100,6 +1107,41 @@ embeddings_without_section() { # SRC (stdout)
         /^[[:space:]]*\[/                         { in_embeddings = 0 }
         !in_embeddings                            { print }
     ' "$1"
+}
+
+# Drops the [communities] section from a TOML file: the section ends at the
+# next header or at EOF. Anything else — comments included — is copied.
+communities_without_section() { # SRC (stdout)
+    awk '
+        /^\[communities(\.[^]]*)?\][[:space:]]*$/ { in_communities = 1; next }
+        /^[[:space:]]*\[/                         { in_communities = 0 }
+        !in_communities                            { print }
+    ' "$1"
+}
+
+# Writes [communities] (beads M28/T691): the seed and algorithm version are
+# part of every stored assignment's identity, so they live in configuration,
+# not in code. Idempotent: the old section is dropped, the new one appended.
+write_communities_config() {
+    cfg="$HOME_DIR/config.toml"
+    block="[communities]
+enabled = true
+seed = 17
+resolution = 1.0
+algorithm_version = \"leiden-rbconfig-1\"
+"
+    tmp="$cfg.new.$$"
+    ( umask 077
+      if [ -f "$cfg" ]; then
+          communities_without_section "$cfg" > "$tmp"
+      else
+          : > "$tmp"
+      fi
+      printf '\n%s' "$block" >> "$tmp" ) || die "cannot write $tmp"
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$cfg" || die "cannot replace $cfg"
+    log "enabled community detection: [communities] seed=17, algorithm=leiden-rbconfig-1"
+    return 0
 }
 
 # Asks for the essential embeddings settings (T173). The defaults are the
@@ -1235,11 +1277,10 @@ toml_escape() { # VALUE (stdout)
 # daemon needs them the first time it is started by hand.
 resolve_coordinates() {
     if [ "$DB" != none ]; then
-        DB_PORT=${DB_PORT:-8001}
+        DB_PORT=${DB_PORT:-5432}
         DB_ENDPOINT=127.0.0.1:$DB_PORT
     fi
-    DB_NAMESPACE=${DB_NAMESPACE:-codemaster}
-    DB_DATABASE=${DB_DATABASE:-local}
+    DB_DATABASE=${DB_DATABASE:-codemaster}
     DB_MISSING_HINT=" (with --db none: --endpoint --user --password; otherwise --user --password)"
     require_credentials
     return 0
@@ -1279,6 +1320,16 @@ else
 fi
 
 pick_prefix
+# Preserve the previous (SurrealDB-era) cm before install_binaries overwrites
+# it: the SurrealDB -> PostgreSQL migration exports through the OLD binary (the
+# new PG-only build cannot read SurrealDB). Only stashed when the current config
+# still points at SurrealDB; the migration offers itself only in that case.
+MIG_OLD_CM=""
+if [ -x "$PREFIX/cm" ] && grep -qs 'engine *= *"surreal_db"' "$HOME_DIR/config.toml" 2>/dev/null; then
+    MIG_OLD_CM="$HOME_DIR/.cm-surreal-pre-migrate"
+    cp -p "$PREFIX/cm" "$MIG_OLD_CM" 2>/dev/null || { MIG_OLD_CM=""; rm -f "$MIG_OLD_CM" 2>/dev/null; }
+fi
+export MIG_OLD_CM
 install_binaries
 install_skills
 export CODEMASTER_HOME="$HOME_DIR"
@@ -1309,8 +1360,78 @@ if [ "$KEEP_CONFIG" = 1 ] || [ "$MERGE_TEMPLATE" = 1 ]; then
     fi
 fi
 
+# --- SurrealDB -> PostgreSQL migration (beads M28; TEMPORARY) ----------------
+# When this install finds a SurrealDB holding indexed data, it offers to move
+# that data into the PostgreSQL it just provisioned, verifies the move with the
+# migration script's count-equality gate, and only then offers to stop and
+# remove the SurrealDB container. The volume is NEVER removed automatically —
+# it stays as a backup until the operator confirms PostgreSQL works.
+#
+# Runs BEFORE write_storage_config so the old cm still reads its SurrealDB
+# coordinates when the migration exports from it. Entirely opt-in: a non-
+# interactive run (--yes / no tty) does not migrate and does not remove.
+# Temporary: delete this block, tools/migrate-surreal-to-pg.sh and
+# crates/cm-storage/src/bin/migrate-surreal-data.rs after the one-version
+# upgrade window closes.
+migrate_surreal_to_pg() {
+    MIG_SCRIPT="${MIG_SCRIPT:-tools/migrate-surreal-to-pg.sh}"
+    MIG_HELPER="${MIG_HELPER:-target/debug/migrate-surreal-data}"
+    [ -f "$MIG_SCRIPT" ] || return 0
+    # The export runs through the PRESERVED SurrealDB-era cm stashed before
+    # install_binaries replaced it; the freshly installed build is PG-only and
+    # cannot read SurrealDB. Without the stash there is nothing to migrate.
+    if [ -z "$MIG_OLD_CM" ] || [ ! -x "$MIG_OLD_CM" ]; then
+        return 0
+    fi
+    # Detection: the previous config pointed at SurrealDB, or a surrealdb
+    # container is up.
+    _sur=0
+    grep -qs 'engine *= *"surreal_db"' "$HOME_DIR/config.toml" 2>/dev/null && _sur=1
+    if [ "$_sur" != 1 ] && command -v docker >/dev/null 2>&1; then
+        docker ps --format '{{.Names}}' 2>/dev/null | grep -q surrealdb && _sur=1
+    fi
+    [ "$_sur" = 1 ] || return 0
+    log ""
+    log "SurrealDB with indexed data detected."
+    if [ "$ASSUME_YES" = 1 ] || [ ! -t 0 ]; then
+        log "  non-interactive: not migrating automatically."
+        log "  to migrate by hand: sh tools/migrate-surreal-to-pg.sh"
+        return 0
+    fi
+    printf 'Migrate the data into PostgreSQL now? [y/N] '
+    read -r _ma
+    case "$_ma" in [yY]*) ;; *) log "  skipped — SurrealDB untouched"; return 0 ;; esac
+    "$MIG_OLD_CM" daemon start >/dev/null 2>&1 || true
+    if ! command -v cargo >/dev/null 2>&1 || [ ! -x "$MIG_HELPER" ]; then
+        log "  building the migration helper (one-time)…"
+        cargo build -p cm-storage --bin migrate-surreal-data >/dev/null 2>&1 \
+            || { log "  helper build failed — migration skipped"; return 0; }
+    fi
+    MIG_HELPER="$MIG_HELPER" OLD_CM="$MIG_OLD_CM" \
+    PG_HOST="${MIG_PG_HOST:-127.0.0.1}" PG_PORT="${DB_PORT:-5432}" \
+    PG_USER="${DB_USER:-postgres}" PG_PASS="${DB_PASS:-}" \
+    PG_DATABASE="${DB_DATABASE:-codemaster}" \
+        sh "$MIG_SCRIPT" || {
+        log "migration incomplete — SurrealDB NOT removed; re-run tools/migrate-surreal-to-pg.sh"
+        return 0
+    }
+    printf 'PostgreSQL verified. Stop+remove the SurrealDB container? (volume kept) [y/N] '
+    read -r _mb
+    case "$_mb" in
+        [yY]*)
+            if command -v docker >/dev/null 2>&1; then
+                for _c in $(docker ps --format '{{.Names}}' 2>/dev/null | grep surrealdb); do
+                    docker stop "$_c" >/dev/null 2>&1 && docker rm "$_c" >/dev/null 2>&1 \
+                        && log "  removed SurrealDB container '$_c' (volume kept as backup)"
+                done
+            fi
+            ;;
+        *) log "  SurrealDB left running — remove it after confirming PostgreSQL works" ;;
+    esac
+}
+
 if [ "$SKIP_RUN" = 1 ]; then
-    log "--no-run: skipping SurrealDB and daemon startup"
+    log "--no-run: skipping PostgreSQL and daemon startup"
     if [ "$STORAGE_REUSED" != 1 ]; then
         pick_db_mode
         resolve_coordinates
@@ -1319,6 +1440,7 @@ if [ "$SKIP_RUN" = 1 ]; then
     if [ "$KEEP_CONFIG" != 1 ]; then
         ask_embeddings_config
         expand_config_template
+        [ "$WITH_COMMUNITIES" = 1 ] && write_communities_config
     fi
     # A skipped start must still catch the T256 trap: if a daemon from the
     # PREVIOUS build owns the socket, every new client talks to it and every
@@ -1332,7 +1454,10 @@ if [ "$SKIP_RUN" = 1 ]; then
     fi
 else
     if [ "$STORAGE_REUSED" != 1 ]; then
-        start_surreal
+        start_postgres
+        # Before write_storage_config rewrites [storage] to postgres, so the old
+        # cm still reads its SurrealDB coordinates when the migration exports.
+        migrate_surreal_to_pg
         write_storage_config
     fi
     # The embeddings questions precede the daemon start on purpose: the
@@ -1341,6 +1466,7 @@ else
     if [ "$KEEP_CONFIG" != 1 ]; then
         ask_embeddings_config
         expand_config_template
+        [ "$WITH_COMMUNITIES" = 1 ] && write_communities_config
     fi
     log "starting daemon"
     # One call, no private wait loop. `cm daemon start` owns the bounded wait for
