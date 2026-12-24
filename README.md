@@ -7,9 +7,9 @@ The product is not intended to replace source files, compilers, tests, debuggers
 ## Product principles
 
 - Rust implementation; modular monolith first, with explicit ports and adapters.
-- One local SurrealDB database for all persistent indexes. No SQLite project index.
-- SurrealDB runs as a local Docker service for development and tests; `cm daemon` is the only writer.
-- One `cm daemon` process owns the embedded SurrealDB/SurrealKV store. CLI and MCP are clients of the daemon; they must not independently open the same embedded database directory.
+- One local PostgreSQL database (pgvector image) for all persistent indexes. No SQLite project index.
+- PostgreSQL runs as a local Docker/Podman service; `cm daemon` is the only writer.
+- One `cm daemon` process owns the store. CLI and MCP are clients of the daemon; they must not independently open the database.
 - Tree-sitter is the syntax backbone. LSP/compiler frontends enrich semantic resolution where available; unsupported or unresolved facts remain explicitly uncertain.
 - Deterministic retrieval and analysis are the default. An internal agentic reasoning mode is optional and must not be required for ordinary search.
 - CLI and MCP call the same application services and return equivalent structured results.
@@ -21,13 +21,13 @@ The product is not intended to replace source files, compilers, tests, debuggers
 
 Requirements for the published binaries: Linux on `x86_64` with **glibc >= 2.35**
 (Ubuntu 22.04, Debian 12) plus Docker,
-Podman or your own SurrealDB 4.0.0 for the database. `cm doctor --deep` checks
+Podman or your own PostgreSQL 17 with the pgvector extension for the database. `cm doctor --deep` checks
 the installation, the coordinates, the database port and whether these binaries
 actually run here.
 
 Release binaries are published for Linux `x86_64` only; on macOS or any other
 platform build for this host with `--from-source`. One command installs `cm`,
-`cm-mcp`, `cm-daemon` and can start the local SurrealDB service:
+`cm-mcp`, `cm-daemon` and can start the local PostgreSQL (pgvector) service:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lvl73/codemaster-dist/master/install.sh -o install.sh
